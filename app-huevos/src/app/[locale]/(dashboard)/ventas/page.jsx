@@ -5,8 +5,9 @@ import useSWR, { mutate } from 'swr';
 import { useTranslations } from 'next-intl';
 import { useSearchParams, useRouter } from 'next/navigation';
 import DataTable from '@/components/ui/DataTable';
-import { getSales, createSale, updateSale, updateSaleDeliveryStatus, getClients, getProducts, getPriceLists, getZones, deleteSale, createClientAdjustment } from '@/lib/api';
+import { getSales, createSale, updateSale, updateSaleDeliveryStatus, markSaleAsPaid, getClients, getProducts, getPriceLists, getZones, getArqueoCategories, deleteSale, createClientAdjustment } from '@/lib/api';
 import ConfirmModal from '@/components/ui/ConfirmModal';
+import { mockPaymentMethods } from '@/lib/mockData';
 
 import { useAuth } from '@/components/providers/AuthProvider';
 import { toast } from 'sonner';
@@ -23,6 +24,14 @@ export default function VentasPage() {
     const [saleToDelete, setSaleToDelete] = useState(null);
     const [saleToDeliver, setSaleToDeliver] = useState(null);
     const [isDelivering, setIsDelivering] = useState(false);
+    const [saleToPay, setSaleToPay] = useState(null);
+    const [isPaying, setIsPaying] = useState(false);
+    const [payFormData, setPayFormData] = useState({
+        paymentMethod: 'cash',
+        date: formatDateLocal(),
+        arqueo_category_id: '',
+        observations: ''
+    });
 
     // Credit Note Modal state
     const [showCreditNoteModal, setShowCreditNoteModal] = useState(false);
@@ -61,6 +70,7 @@ export default function VentasPage() {
     const { data: products = [], isLoading: isProductsLoading } = useSWR('products', () => getProducts());
     const { data: priceLists = [], isLoading: isPriceListsLoading } = useSWR('priceLists', () => getPriceLists());
     const { data: zones = [], isLoading: isZonesLoading } = useSWR('zones', () => getZones());
+    const { data: arqueoCategories = [] } = useSWR('arqueoCategories', () => getArqueoCategories());
 
     const isLoading = isSalesLoading || isClientsLoading || isProductsLoading || isPriceListsLoading || isZonesLoading;
     const error = salesError ? 'No se pudieron cargar los datos de ventas. Verifique su conexión.' : null;
@@ -143,11 +153,12 @@ export default function VentasPage() {
                 if (showModal) setShowModal(false);
                 if (saleToDelete) setSaleToDelete(null);
                 if (saleToDeliver) setSaleToDeliver(null);
+                if (saleToPay) setSaleToPay(null);
             }
         };
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [showModal, saleToDelete, saleToDeliver]);
+    }, [showModal, saleToDelete, saleToDeliver, saleToPay]);
 
     // Persistence: Save draft on changes
     useEffect(() => {
@@ -538,17 +549,52 @@ export default function VentasPage() {
         };
 
         try {
+            const isMarkingPaid = formData.status === 'paid';
+            const effectivePaymentMethod = (formData.saleType && formData.saleType !== 'cc' && formData.saleType !== 'contado')
+                ? formData.saleType
+                : 'cash';
+
             if (editingSaleId) {
                 const originalSale = sales.find(s => s.id === editingSaleId);
-                const wasDelivered = Boolean(originalSale?.isDelivered || originalSale?.status === 'success');
+                const wasDelivered = Boolean(originalSale?.isDelivered || originalSale?.status === 'success' || originalSale?.status === 'paid');
+                const wasPaid = originalSale?.status === 'paid';
 
-                await updateSale(editingSaleId, saleData);
+                await updateSale(editingSaleId, {
+                    ...saleData,
+                    saleType: isMarkingPaid ? effectivePaymentMethod : saleData.saleType,
+                    status: isMarkingPaid ? (wasPaid ? 'paid' : (wasDelivered ? 'success' : 'pending')) : saleData.status
+                });
 
-                if (!wasDelivered && (formData.status === 'success' || formData.isDelivered)) {
+                if (isMarkingPaid) {
+                    await markSaleAsPaid(editingSaleId, {
+                        paymentMethod: effectivePaymentMethod,
+                        date: formData.date || formatDateLocal(),
+                        arqueo_category_id: resolveArqueoCategoryForMethod(effectivePaymentMethod) ? parseInt(resolveArqueoCategoryForMethod(effectivePaymentMethod)) : null,
+                        collectorId: currentProfile?.id,
+                        editorId: currentProfile?.id
+                    });
+                    mutate('collections');
+                } else if (!wasDelivered && (formData.status === 'success' || formData.isDelivered)) {
                     await updateSaleDeliveryStatus([editingSaleId], true);
                 }
             } else {
-                await createSale(saleData);
+                const created = await createSale({
+                    ...saleData,
+                    saleType: isMarkingPaid ? effectivePaymentMethod : saleData.saleType,
+                    status: isMarkingPaid ? 'pending' : (formData.status || 'pending'),
+                    isDelivered: formData.status === 'success'
+                });
+
+                if (isMarkingPaid && created?.id) {
+                    await markSaleAsPaid(created.id, {
+                        paymentMethod: effectivePaymentMethod,
+                        date: formData.date || formatDateLocal(),
+                        arqueo_category_id: resolveArqueoCategoryForMethod(effectivePaymentMethod) ? parseInt(resolveArqueoCategoryForMethod(effectivePaymentMethod)) : null,
+                        collectorId: currentProfile?.id,
+                        editorId: currentProfile?.id
+                    });
+                    mutate('collections');
+                }
             }
 
             // Clean draft immediately after success
@@ -588,7 +634,7 @@ export default function VentasPage() {
 
         const normalizedClientId = sale.clientId ?? sale.client_id ?? '';
         const normalizedDate = sale.date ? formatDateLocal(sale.date) : formatDateLocal();
-        const isAlreadyDelivered = Boolean(sale.isDelivered || sale.status === 'success');
+        const isAlreadyDelivered = Boolean(sale.isDelivered || sale.status === 'success' || sale.status === 'paid');
 
         // Prepare cart items
         // Important: in the table rows, items are already formatted
@@ -610,7 +656,7 @@ export default function VentasPage() {
             quantityType: 'unidades',
             unitPrice: 0,
             saleType: sale.saleType || 'contado',
-            status: isAlreadyDelivered ? 'success' : (sale.status || 'pending'),
+            status: sale.status === 'paid' ? 'paid' : (isAlreadyDelivered ? 'success' : (sale.status || 'pending')),
             isDelivered: isAlreadyDelivered
         });
         setCartItems(items);
@@ -651,6 +697,74 @@ export default function VentasPage() {
         }
     };
 
+    const resolveArqueoCategoryForMethod = (method) => {
+        if (!arqueoCategories || arqueoCategories.length === 0) return '';
+        if (method === 'cash') {
+            const cat = arqueoCategories.find(c => (c.name || '').toLowerCase().includes('efectivo'));
+            return cat ? String(cat.id) : '';
+        }
+        if (method === 'transfer' || method === 'mercadoPago') {
+            const cat = arqueoCategories.find(c =>
+                (c.name || '').toLowerCase().includes('banco') ||
+                (c.name || '').toLowerCase().includes('digital') ||
+                (c.name || '').toLowerCase().includes('transferencia')
+            );
+            return cat ? String(cat.id) : '';
+        }
+        return '';
+    };
+
+    const openPayModal = (sale) => {
+        if (!sale) return;
+        const defaultMethod = (sale.saleType && sale.saleType !== 'cc' && sale.saleType !== 'contado') ? sale.saleType : 'cash';
+        setPayFormData({
+            paymentMethod: defaultMethod,
+            date: formatDateLocal(),
+            arqueo_category_id: resolveArqueoCategoryForMethod(defaultMethod),
+            observations: ''
+        });
+        setSaleToPay(sale);
+    };
+
+    const handlePayInputChange = (e) => {
+        const { name, value } = e.target;
+        setPayFormData(prev => {
+            const updates = { [name]: value };
+            if (name === 'paymentMethod') {
+                const resolvedCat = resolveArqueoCategoryForMethod(value);
+                if (resolvedCat) {
+                    updates.arqueo_category_id = resolvedCat;
+                }
+            }
+            return { ...prev, ...updates };
+        });
+    };
+
+    const confirmPayment = async () => {
+        if (!saleToPay) return;
+        setIsPaying(true);
+        try {
+            await markSaleAsPaid(saleToPay.id, {
+                paymentMethod: payFormData.paymentMethod,
+                date: payFormData.date || formatDateLocal(),
+                arqueo_category_id: payFormData.arqueo_category_id ? parseInt(payFormData.arqueo_category_id) : null,
+                observations: payFormData.observations,
+                collectorId: currentProfile?.id,
+                editorId: currentProfile?.id
+            });
+            toast.success(`Venta #${saleToPay.id} marcada como cobrada y cobranza registrada.`);
+            setSaleToPay(null);
+            mutate('sales');
+            mutate('clients');
+            mutate('collections');
+        } catch (error) {
+            console.error('Error al cobrar venta:', error);
+            toast.error(error?.message || 'Error al marcar la venta como cobrada. Verifique su conexión.');
+        } finally {
+            setIsPaying(false);
+        }
+    };
+
     const columns = [
         { key: 'id', label: '#' },
         {
@@ -663,27 +777,39 @@ export default function VentasPage() {
             label: 'Cobro',
             render: (_, row) => {
                 const method = row.saleType;
+                const badgeStyle = canConfirmDelivery ? { cursor: 'pointer', userSelect: 'none' } : undefined;
+                const handleClick = (e) => {
+                    if (canConfirmDelivery) {
+                        e.stopPropagation();
+                        openPayModal(row);
+                    }
+                };
+                const titleText = canConfirmDelivery ? 'Haga clic para elegir o cambiar el método de pago' : undefined;
+
                 if (method === 'cash' || method === 'efectivo') {
-                    return <span className="badge badge-success">💵 Efectivo</span>;
+                    return <span className="badge badge-success" style={badgeStyle} onClick={handleClick} title={titleText}>💵 Efectivo</span>;
                 }
                 if (method === 'transfer' || method === 'transferencia') {
-                    return <span className="badge badge-info">🏦 Transferencia</span>;
+                    return <span className="badge badge-info" style={badgeStyle} onClick={handleClick} title={titleText}>🏦 Transferencia</span>;
                 }
                 if (method === 'mercadoPago') {
-                    return <span className="badge badge-warning">📱 Mercado Pago</span>;
+                    return <span className="badge badge-warning" style={badgeStyle} onClick={handleClick} title={titleText}>📱 Mercado Pago</span>;
                 }
                 if (method === 'check') {
-                    return <span className="badge badge-secondary">📄 Cheque</span>;
+                    return <span className="badge badge-secondary" style={badgeStyle} onClick={handleClick} title={titleText}>📄 Cheque</span>;
+                }
+                if (method === 'other') {
+                    return <span className="badge badge-secondary" style={badgeStyle} onClick={handleClick} title={titleText}>💳 Otro</span>;
                 }
                 if (method === 'multiple') {
-                    return <span className="badge badge-secondary">⚡ Mixto</span>;
+                    return <span className="badge badge-secondary" style={badgeStyle} onClick={handleClick} title={titleText}>⚡ Mixto</span>;
                 }
                 if (method === 'contado') {
-                    return <span className="badge badge-success">💵 Contado</span>;
+                    return <span className="badge badge-success" style={badgeStyle} onClick={handleClick} title={titleText}>💵 Contado</span>;
                 }
                 const isCC = method === 'cc' || (row.status === 'pending' && row.status !== 'venta_rapida');
                 return (
-                    <span className={`badge ${isCC ? 'badge-info' : 'badge-success'}`}>
+                    <span className={`badge ${isCC ? 'badge-info' : 'badge-success'}`} style={badgeStyle} onClick={handleClick} title={titleText}>
                         {isCC ? '📋 Cuenta Corriente' : '💵 Contado'}
                     </span>
                 );
@@ -740,18 +866,80 @@ export default function VentasPage() {
                     );
                 }
 
-                const isDelivered = Boolean(row.isDelivered || value === 'success');
+                const isPaid = value === 'paid' || value === 'cobrado';
+                const isDelivered = Boolean(row.isDelivered || value === 'success' || isPaid);
+                const methodLabel = row.saleType === 'cash' || row.saleType === 'efectivo' ? 'Efectivo'
+                    : row.saleType === 'transfer' || row.saleType === 'transferencia' ? 'Transferencia'
+                    : row.saleType === 'mercadoPago' ? 'Mercado Pago'
+                    : row.saleType === 'check' ? 'Cheque'
+                    : row.saleType === 'other' ? 'Otro'
+                    : '';
+
+                if (isPaid) {
+                    return (
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                            <span className="badge badge-success" style={{ fontWeight: '600' }}>
+                                ✓ Entregado
+                            </span>
+                            <span
+                                className="badge"
+                                style={{
+                                    background: 'rgba(16, 185, 129, 0.2)',
+                                    color: '#10b981',
+                                    border: '1px solid rgba(16, 185, 129, 0.4)',
+                                    fontWeight: '700',
+                                    cursor: canConfirmDelivery ? 'pointer' : 'default',
+                                    userSelect: 'none'
+                                }}
+                                onClick={(e) => {
+                                    if (canConfirmDelivery) {
+                                        e.stopPropagation();
+                                        openPayModal(row);
+                                    }
+                                }}
+                                title={canConfirmDelivery ? 'Haga clic para cambiar el método de pago' : undefined}
+                            >
+                                💲 Cobrado{methodLabel ? ` (${methodLabel})` : ''}
+                            </span>
+                        </div>
+                    );
+                }
 
                 if (isDelivered) {
                     return (
-                        <span className="badge badge-success" style={{ fontWeight: '600' }}>
-                            ✓ Entregado
-                        </span>
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                            <span className="badge badge-success" style={{ fontWeight: '600' }}>
+                                ✓ Entregado
+                            </span>
+                            {canConfirmDelivery && (
+                                <button
+                                    type="button"
+                                    className="btn btn-secondary"
+                                    style={{
+                                        fontSize: '11px',
+                                        padding: '2px 8px',
+                                        color: 'var(--accent-primary)',
+                                        borderColor: 'var(--accent-primary)',
+                                        borderRadius: '4px',
+                                        cursor: 'pointer',
+                                        fontWeight: '600',
+                                        whiteSpace: 'nowrap'
+                                    }}
+                                    onClick={(e) => {
+                                        e.stopPropagation();
+                                        openPayModal(row);
+                                    }}
+                                    title="Marcar como cobrado"
+                                >
+                                    💲 Cobrar
+                                </button>
+                            )}
+                        </div>
                     );
                 }
 
                 return (
-                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                         <span
                             className="badge badge-warning"
                             style={{
@@ -769,27 +957,50 @@ export default function VentasPage() {
                             ⏳ {t('pending')}
                         </span>
                         {canConfirmDelivery && (
-                            <button
-                                type="button"
-                                className="btn btn-secondary"
-                                style={{
-                                    fontSize: '11px',
-                                    padding: '2px 8px',
-                                    color: 'var(--accent-success)',
-                                    borderColor: 'var(--accent-success)',
-                                    borderRadius: '4px',
-                                    cursor: 'pointer',
-                                    fontWeight: '600',
-                                    whiteSpace: 'nowrap'
-                                }}
-                                onClick={(e) => {
-                                    e.stopPropagation();
-                                    setSaleToDeliver(row);
-                                }}
-                                title="Marcar como entregado"
-                            >
-                                ✓ Entregar
-                            </button>
+                            <>
+                                <button
+                                    type="button"
+                                    className="btn btn-secondary"
+                                    style={{
+                                        fontSize: '11px',
+                                        padding: '2px 8px',
+                                        color: 'var(--accent-success)',
+                                        borderColor: 'var(--accent-success)',
+                                        borderRadius: '4px',
+                                        cursor: 'pointer',
+                                        fontWeight: '600',
+                                        whiteSpace: 'nowrap'
+                                    }}
+                                    onClick={(e) => {
+                                        e.stopPropagation();
+                                        setSaleToDeliver(row);
+                                    }}
+                                    title="Marcar como entregado"
+                                >
+                                    ✓ Entregar
+                                </button>
+                                <button
+                                    type="button"
+                                    className="btn btn-secondary"
+                                    style={{
+                                        fontSize: '11px',
+                                        padding: '2px 8px',
+                                        color: 'var(--accent-primary)',
+                                        borderColor: 'var(--accent-primary)',
+                                        borderRadius: '4px',
+                                        cursor: 'pointer',
+                                        fontWeight: '600',
+                                        whiteSpace: 'nowrap'
+                                    }}
+                                    onClick={(e) => {
+                                        e.stopPropagation();
+                                        openPayModal(row);
+                                    }}
+                                    title="Entregar y marcar como cobrado"
+                                >
+                                    💲 Cobrar
+                                </button>
+                            </>
                         )}
                     </div>
                 );
@@ -888,7 +1099,7 @@ export default function VentasPage() {
                             const clientName = (sale.clientName || getClientName(sale.clientId) || '').toLowerCase();
                             const productNames = (sale.items || []).map(i => i.productName.toLowerCase()).join(' ');
                             const id = sale.id.toString();
-                            const statusText = (sale.isDelivered || sale.status === 'success') ? 'entregado' : 'pendiente';
+                            const statusText = sale.status === 'paid' ? 'cobrado entregado' : ((sale.isDelivered || sale.status === 'success') ? 'entregado' : 'pendiente');
 
                             return clientName.includes(term) || productNames.includes(term) || id.includes(term) || statusText.includes(term);
                         })}
@@ -1111,46 +1322,49 @@ export default function VentasPage() {
                                 </div>
                             )}
 
-                            <div style={{ display: 'grid', gridTemplateColumns: editingSaleId ? '1fr 1fr' : '1fr', gap: '16px' }}>
+                            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' }}>
                                 <div className="form-group">
-                                    <label className="form-label">{t('saleType')}</label>
+                                    <label className="form-label">Condición / Método de Pago</label>
                                     <select
                                         className="form-select"
                                         name="saleType"
                                         value={formData.saleType}
                                         onChange={handleInputChange}
                                     >
-                                        <option value="contado">Contado</option>
-                                        <option value="cc">Cuenta Corriente</option>
+                                        <option value="contado">💵 Contado (General)</option>
+                                        <option value="cash">💵 Efectivo</option>
+                                        <option value="transfer">🏦 Transferencia</option>
+                                        <option value="mercadoPago">📱 Mercado Pago</option>
+                                        <option value="check">📄 Cheque</option>
+                                        <option value="other">💳 Otro</option>
+                                        <option value="cc">📋 Cuenta Corriente</option>
                                     </select>
                                 </div>
-                                {editingSaleId && (
-                                    <div className="form-group">
-                                        <label className="form-label">Estado de Entrega</label>
-                                        <select
-                                            className="form-select"
-                                            name="status"
-                                            value={formData.status === 'success' || formData.isDelivered ? 'success' : 'pending'}
-                                            onChange={(e) => {
-                                                const newStatus = e.target.value;
-                                                setFormData(prev => ({
-                                                    ...prev,
-                                                    status: newStatus,
-                                                    isDelivered: newStatus === 'success'
-                                                }));
-                                            }}
-                                            disabled={Boolean(sales.find(s => s.id === editingSaleId)?.isDelivered)}
-                                        >
-                                            <option value="pending">⏳ Pendiente</option>
-                                            <option value="success">✓ Entregado</option>
-                                        </select>
-                                        {sales.find(s => s.id === editingSaleId)?.isDelivered && (
-                                            <small style={{ color: 'var(--text-muted)', fontSize: '11px', marginTop: '4px', display: 'block' }}>
-                                                Esta venta ya fue entregada y su saldo registrado.
-                                            </small>
-                                        )}
-                                    </div>
-                                )}
+                                <div className="form-group">
+                                    <label className="form-label">Estado de Entrega / Cobro</label>
+                                    <select
+                                        className="form-select"
+                                        name="status"
+                                        value={formData.status === 'paid' ? 'paid' : (formData.status === 'success' || formData.isDelivered ? 'success' : 'pending')}
+                                        onChange={(e) => {
+                                            const newStatus = e.target.value;
+                                            setFormData(prev => ({
+                                                ...prev,
+                                                status: newStatus,
+                                                isDelivered: newStatus === 'success' || newStatus === 'paid',
+                                                saleType: newStatus === 'paid' && (prev.saleType === 'cc' || prev.saleType === 'contado') ? 'cash' : prev.saleType
+                                            }));
+                                        }}
+                                    >
+                                        <option value="pending" disabled={Boolean(editingSaleId && (sales.find(s => s.id === editingSaleId)?.isDelivered || sales.find(s => s.id === editingSaleId)?.status === 'paid'))}>
+                                            ⏳ Pendiente
+                                        </option>
+                                        <option value="success" disabled={Boolean(editingSaleId && sales.find(s => s.id === editingSaleId)?.status === 'paid')}>
+                                            ✓ Entregado
+                                        </option>
+                                        <option value="paid">💲 Cobrado</option>
+                                    </select>
+                                </div>
                             </div>
 
                             <div style={{
@@ -1421,6 +1635,146 @@ export default function VentasPage() {
                 cancelText="Cancelar"
                 type="info"
             />
+
+            {/* Modal de Confirmación de Cobro */}
+            {saleToPay && (
+                <div className="modal-overlay" onClick={() => !isPaying && setSaleToPay(null)}>
+                    <div className="modal" style={{ maxWidth: '480px' }} onClick={(e) => e.stopPropagation()}>
+                        <div className="modal-header">
+                            <h3 className="modal-title">💲 Marcar Venta como Cobrada</h3>
+                            <button className="modal-close" onClick={() => setSaleToPay(null)} disabled={isPaying}>✕</button>
+                        </div>
+                        <div className="modal-body">
+                            <div style={{
+                                padding: '14px',
+                                background: 'var(--bg-tertiary)',
+                                borderRadius: 'var(--radius-md)',
+                                marginBottom: '16px',
+                                border: '1px solid var(--border-color)'
+                            }}>
+                                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px', fontSize: '14px' }}>
+                                    <span style={{ color: 'var(--text-muted)' }}>Pedido:</span>
+                                    <span style={{ fontWeight: '600' }}>#{saleToPay.id}</span>
+                                </div>
+                                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px', fontSize: '14px' }}>
+                                    <span style={{ color: 'var(--text-muted)' }}>Cliente:</span>
+                                    <span style={{ fontWeight: '600' }}>{saleToPay.clientName || getClientName(saleToPay.clientId)}</span>
+                                </div>
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: '8px', borderTop: '1px solid var(--border-color)' }}>
+                                    <span style={{ fontWeight: '600' }}>Total a Cobrar:</span>
+                                    <span style={{ fontSize: '20px', fontWeight: '700', color: 'var(--accent-success)' }}>
+                                        {formatCurrency(saleToPay.total)}
+                                    </span>
+                                </div>
+                                {!saleToPay.isDelivered && saleToPay.status !== 'success' && (
+                                    <div style={{ marginTop: '10px', fontSize: '12px', color: 'var(--accent-warning, #f59e0b)', fontWeight: '500' }}>
+                                        ℹ️ Esta venta está pendiente de entrega: se marcará como entregada y cobrada simultáneamente.
+                                    </div>
+                                )}
+                            </div>
+
+                            <div className="form-group">
+                                <label className="form-label">Elegir Método de Pago *</label>
+                                <div style={{
+                                    display: 'grid',
+                                    gridTemplateColumns: 'repeat(auto-fit, minmax(125px, 1fr))',
+                                    gap: '8px',
+                                    marginBottom: '10px'
+                                }}>
+                                    {[
+                                        { id: 'cash', label: '💵 Efectivo' },
+                                        { id: 'transfer', label: '🏦 Transferencia' },
+                                        { id: 'mercadoPago', label: '📱 Mercado Pago' },
+                                        { id: 'check', label: '📄 Cheque' },
+                                        { id: 'other', label: '💳 Otro' }
+                                    ].map(m => {
+                                        const isSelected = payFormData.paymentMethod === m.id;
+                                        return (
+                                            <button
+                                                key={m.id}
+                                                type="button"
+                                                onClick={() => handlePayInputChange({ target: { name: 'paymentMethod', value: m.id } })}
+                                                style={{
+                                                    padding: '10px 8px',
+                                                    borderRadius: 'var(--radius-sm, 6px)',
+                                                    border: isSelected ? '2px solid var(--accent-success, #10b981)' : '1px solid var(--border-color)',
+                                                    background: isSelected ? 'rgba(16, 185, 129, 0.15)' : 'var(--bg-secondary)',
+                                                    color: isSelected ? 'var(--accent-success, #10b981)' : 'var(--text-primary)',
+                                                    fontWeight: isSelected ? '700' : '500',
+                                                    fontSize: '13px',
+                                                    cursor: 'pointer',
+                                                    textAlign: 'center',
+                                                    transition: 'all 0.15s ease'
+                                                }}
+                                            >
+                                                {m.label}
+                                            </button>
+                                        );
+                                    })}
+                                </div>
+                            </div>
+
+                            {arqueoCategories.length > 0 && (
+                                <div className="form-group">
+                                    <label className="form-label">Categoría Arqueo</label>
+                                    <select
+                                        className="form-select"
+                                        name="arqueo_category_id"
+                                        value={payFormData.arqueo_category_id}
+                                        onChange={handlePayInputChange}
+                                    >
+                                        <option value="">Seleccionar categoría...</option>
+                                        {arqueoCategories.map(cat => (
+                                            <option key={cat.id} value={cat.id}>
+                                                {cat.name}{cat.is_default && cat.name === 'Efectivo' ? ' (default)' : ''}
+                                            </option>
+                                        ))}
+                                    </select>
+                                </div>
+                            )}
+
+                            <div className="form-group">
+                                <label className="form-label">Fecha de Cobro</label>
+                                <input
+                                    type="date"
+                                    className="form-input"
+                                    name="date"
+                                    value={payFormData.date}
+                                    onChange={handlePayInputChange}
+                                />
+                            </div>
+
+                            <div className="form-group" style={{ marginBottom: 0 }}>
+                                <label className="form-label">Observaciones (opcional)</label>
+                                <input
+                                    type="text"
+                                    className="form-input"
+                                    name="observations"
+                                    value={payFormData.observations}
+                                    onChange={handlePayInputChange}
+                                    placeholder={`Ej: Cobro Venta #${saleToPay.id}`}
+                                />
+                            </div>
+                        </div>
+                        <div className="modal-footer">
+                            <button
+                                className="btn btn-secondary"
+                                onClick={() => setSaleToPay(null)}
+                                disabled={isPaying}
+                            >
+                                Cancelar
+                            </button>
+                            <button
+                                className="btn btn-success"
+                                onClick={confirmPayment}
+                                disabled={isPaying}
+                            >
+                                {isPaying ? 'Registrando cobro...' : '✓ Confirmar Cobro'}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
         </div>
     );
 }

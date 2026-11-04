@@ -437,7 +437,7 @@ export const updateSaleDeliveryStatus = async (saleIds, isDelivered) => {
                 console.log(`API: Cambiando estado de entrega. Impactando saldo para cliente ${sale.client_id}`);
 
                 // FIRST update the sale status to prevent race conditions
-                const newStatus = sale.status === 'venta_rapida' ? 'venta_rapida' : (isDelivered ? 'success' : 'pending');
+                const newStatus = sale.status === 'venta_rapida' ? 'venta_rapida' : (sale.status === 'paid' ? 'paid' : (isDelivered ? 'success' : 'pending'));
                 const { error: saleUpdateError } = await supabase
                     .from('sales')
                     .update({ 
@@ -458,6 +458,87 @@ export const updateSaleDeliveryStatus = async (saleIds, isDelivered) => {
         return { success: true };
     } catch (e) {
         console.error('API: Error en updateSaleDeliveryStatus:', e);
+        throw e;
+    }
+};
+
+export const markSaleAsPaid = async (saleId, paymentData = {}) => {
+    try {
+        const { data: sale, error: fetchError } = await supabase
+            .from('sales')
+            .select('id, total, client_id, is_delivered, status, sale_type, date')
+            .eq('id', saleId)
+            .single();
+
+        if (fetchError) throw fetchError;
+        if (!sale) throw new Error('No se encontró la venta');
+
+        const paymentMethod = paymentData.paymentMethod || 'cash';
+        const wasAlreadyPaid = sale.status === 'paid';
+
+        // 1. Marcar la venta como entregada (si estaba pendiente impacta saldo vía trigger), status = 'paid' y actualizar medio de pago
+        const { error: saleUpdateError } = await supabase
+            .from('sales')
+            .update({
+                is_delivered: true,
+                status: 'paid',
+                sale_type: paymentMethod
+            })
+            .eq('id', saleId);
+
+        if (saleUpdateError) throw saleUpdateError;
+
+        // 2. Si ya estaba cobrada, actualizamos el medio de pago en la cobranza existente (si existe) para no duplicar el cobro
+        const obsPrefix = `Cobro Venta #${sale.id}`;
+        const obsText = (paymentData.observations || '').trim();
+        const finalObs = obsText ? `${obsPrefix} - ${obsText}` : obsPrefix;
+
+        if (wasAlreadyPaid) {
+            const { data: existingCols } = await supabase
+                .from('collections')
+                .select('id')
+                .eq('client_id', sale.client_id)
+                .ilike('observations', `${obsPrefix}%`)
+                .limit(1);
+
+            if (existingCols && existingCols.length > 0) {
+                let arqueo_category_id = paymentData.arqueo_category_id || null;
+                if (!arqueo_category_id && paymentMethod === 'cash') {
+                    const { data: cat } = await supabase.from('arqueo_categories').select('id').eq('name', 'Efectivo').single();
+                    arqueo_category_id = cat?.id || null;
+                }
+                const { data: updatedCol, error: updateColErr } = await supabase
+                    .from('collections')
+                    .update({
+                        payment_method: paymentMethod,
+                        arqueo_category_id,
+                        date: paymentData.date || sale.date || formatDateLocal(),
+                        observations: finalObs
+                    })
+                    .eq('id', existingCols[0].id)
+                    .select()
+                    .single();
+                if (updateColErr) throw updateColErr;
+                return { saleId, collection: updatedCol, updated: true };
+            }
+        }
+
+        // 3. Registrar la cobranza correspondiente (descuenta el saldo vía trigger e impacta en Arqueo/Cobranzas)
+        const collection = await createCollection({
+            clientId: sale.client_id,
+            date: paymentData.date || formatDateLocal(),
+            amount: parseFloat(sale.total || 0),
+            paymentMethod: paymentMethod,
+            observations: finalObs,
+            collectorId: paymentData.collectorId,
+            currency: 'ARS',
+            arqueo_category_id: paymentData.arqueo_category_id || null,
+            editorId: paymentData.editorId || paymentData.collectorId
+        });
+
+        return { saleId, collection, updated: false };
+    } catch (e) {
+        console.error('API: Error en markSaleAsPaid:', e);
         throw e;
     }
 };
