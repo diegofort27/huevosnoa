@@ -200,7 +200,7 @@ body {
     gap: 6px;
   }
   
-  .nav-items-grid .nav-item span:not(.nav-item-icon) {
+  .nav-items-grid .nav-item span:not(.nav-item-icon):not(.nav-drag-handle) {
     font-size: 11px;
     line-height: 1.2;
     white-space: normal;
@@ -210,6 +210,34 @@ body {
     font-size: 20px;
     margin-bottom: 2px;
   }
+}
+
+.nav-item-draggable {
+  cursor: grab;
+}
+
+.nav-item-draggable:active {
+  cursor: grabbing;
+}
+
+.nav-drag-handle {
+  position: absolute;
+  top: 4px;
+  right: 5px;
+  font-size: 10px;
+  line-height: 1;
+  color: var(--text-muted);
+  opacity: 0;
+  transition: opacity 0.15s ease;
+  pointer-events: none;
+}
+
+.nav-item-draggable:hover .nav-drag-handle {
+  opacity: 0.6;
+}
+
+.nav-item.active .nav-drag-handle {
+  color: var(--text-primary);
 }
 
 

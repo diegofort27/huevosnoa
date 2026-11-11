@@ -5,8 +5,10 @@ import { usePathname } from 'next/navigation';
 import { useTranslations, useLocale } from 'next-intl';
 import { useAuth } from '@/components/providers/AuthProvider';
 import { useBrand } from '@/components/providers/BrandProvider';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { supabase } from '@/lib/supabase';
+
+const STORAGE_KEY_BASE = 'sidebar_main_menu_order';
 
 export default function Sidebar({ isOpen, onClose }) {
     const t = useTranslations('nav');
@@ -14,6 +16,50 @@ export default function Sidebar({ isOpen, onClose }) {
     const pathname = usePathname();
     const { hasPermission, profile, profileLoading } = useAuth();
     const { companyName, companyLogoUrl } = useBrand();
+
+    const [menuOrder, setMenuOrder] = useState([]);
+    const [draggedKey, setDraggedKey] = useState(null);
+    const [dragOverKey, setDragOverKey] = useState(null);
+    const wasDraggingRef = useRef(false);
+
+    useEffect(() => {
+        try {
+            const userKey = profile?.id ? `${STORAGE_KEY_BASE}_${profile.id}` : null;
+            const saved = (userKey && localStorage.getItem(userKey)) || localStorage.getItem(STORAGE_KEY_BASE);
+            if (saved) {
+                const parsed = JSON.parse(saved);
+                if (Array.isArray(parsed)) {
+                    setMenuOrder(parsed);
+                }
+            }
+        } catch (e) {
+            console.error('Error loading sidebar order:', e);
+        }
+    }, [profile?.id]);
+
+    const saveMenuOrder = (newOrder) => {
+        setMenuOrder(newOrder);
+        try {
+            localStorage.setItem(STORAGE_KEY_BASE, JSON.stringify(newOrder));
+            if (profile?.id) {
+                localStorage.setItem(`${STORAGE_KEY_BASE}_${profile.id}`, JSON.stringify(newOrder));
+            }
+        } catch (e) {
+            console.error('Error saving sidebar order:', e);
+        }
+    };
+
+    const handleResetOrder = () => {
+        setMenuOrder([]);
+        try {
+            localStorage.removeItem(STORAGE_KEY_BASE);
+            if (profile?.id) {
+                localStorage.removeItem(`${STORAGE_KEY_BASE}_${profile.id}`);
+            }
+        } catch (e) {
+            console.error('Error resetting sidebar order:', e);
+        }
+    };
 
     const isActive = (path) => {
         const fullPath = `/${locale}/${path}`;
@@ -99,8 +145,57 @@ export default function Sidebar({ isOpen, onClose }) {
 
     // Fallback: if profile failed to load completely (profile=null), we might show all items or hide them.
     // However, if profile exists, we MUST only show filtered items, even if it's empty.
-    const displayMainItems = showSkeleton ? [] :
+    const rawDisplayMainItems = showSkeleton ? [] :
         (profile ? filteredMainMenuItems : mainMenuItems);
+
+    const displayMainItems = [...rawDisplayMainItems].sort((a, b) => {
+        if (!menuOrder || menuOrder.length === 0) return 0;
+        const idxA = menuOrder.indexOf(a.key);
+        const idxB = menuOrder.indexOf(b.key);
+        if (idxA === -1 && idxB === -1) return 0;
+        if (idxA === -1) return 1;
+        if (idxB === -1) return -1;
+        return idxA - idxB;
+    });
+
+    const handleDragStart = (e, key) => {
+        wasDraggingRef.current = true;
+        setDraggedKey(key);
+        e.dataTransfer.effectAllowed = 'move';
+        try {
+            e.dataTransfer.setData('text/plain', key);
+        } catch (_) {}
+    };
+
+    const handleDragOver = (e, targetKey) => {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        if (!draggedKey || draggedKey === targetKey) return;
+        setDragOverKey(targetKey);
+
+        const currentKeys = displayMainItems.map(item => item.key);
+        const fromIndex = currentKeys.indexOf(draggedKey);
+        const toIndex = currentKeys.indexOf(targetKey);
+        if (fromIndex === -1 || toIndex === -1 || fromIndex === toIndex) return;
+
+        const updatedKeys = [...currentKeys];
+        updatedKeys.splice(fromIndex, 1);
+        updatedKeys.splice(toIndex, 0, draggedKey);
+
+        // Preserve any non-displayed keys at the end
+        const allKeys = mainMenuItems.map(i => i.key);
+        const missingKeys = allKeys.filter(k => !updatedKeys.includes(k));
+        saveMenuOrder([...updatedKeys, ...missingKeys]);
+    };
+
+    const handleDragEnd = () => {
+        setDraggedKey(null);
+        setDragOverKey(null);
+        setTimeout(() => {
+            wasDraggingRef.current = false;
+        }, 50);
+    };
+
     const displayReportItems = showSkeleton ? [] :
         (profile ? filteredReportItems : reportItems);
     const displayFiscalItems = showSkeleton ? [] :
@@ -145,17 +240,67 @@ export default function Sidebar({ isOpen, onClose }) {
                     <span>{companyName}</span>
                 </div>
                 <nav className="nav-section">
-                    <div className="nav-section-title">{t('mainMenu')}</div>
+                    <div className="nav-section-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <span>{t('mainMenu')}</span>
+                        {menuOrder.length > 0 && (
+                            <button
+                                type="button"
+                                onClick={handleResetOrder}
+                                title="Restablecer orden original"
+                                style={{
+                                    background: 'none',
+                                    border: 'none',
+                                    color: 'var(--text-muted)',
+                                    fontSize: '11px',
+                                    cursor: 'pointer',
+                                    padding: '2px 4px',
+                                    borderRadius: '4px'
+                                }}
+                            >
+                                ↺
+                            </button>
+                        )}
+                    </div>
                     <div className="nav-items-grid">
                         {showSkeleton ? renderSkeletonItems(10) : (
-                            displayMainItems.map((item) => (
-                                <Link key={item.key} href={item.href}
-                                    className={`nav-item ${isActive(item.key) ? 'active' : ''}`}
-                                    onClick={onClose}>
-                                    <span className="nav-item-icon">{item.icon}</span>
-                                    <span>{item.label}</span>
-                                </Link>
-                            ))
+                            displayMainItems.map((item) => {
+                                const isBeingDragged = draggedKey === item.key;
+                                const isDragTarget = dragOverKey === item.key && draggedKey !== item.key;
+                                return (
+                                    <Link
+                                        key={item.key}
+                                        href={item.href}
+                                        draggable
+                                        onDragStart={(e) => handleDragStart(e, item.key)}
+                                        onDragOver={(e) => handleDragOver(e, item.key)}
+                                        onDrop={(e) => {
+                                            e.preventDefault();
+                                            handleDragEnd();
+                                        }}
+                                        onDragEnd={handleDragEnd}
+                                        className={`nav-item nav-item-draggable ${isActive(item.key) ? 'active' : ''}`}
+                                        style={{
+                                            opacity: isBeingDragged ? 0.45 : 1,
+                                            transform: isBeingDragged ? 'scale(0.95)' : 'none',
+                                            outline: isDragTarget ? '2px dashed var(--accent-primary)' : 'none',
+                                            position: 'relative',
+                                            userSelect: 'none'
+                                        }}
+                                        onClick={(e) => {
+                                            if (wasDraggingRef.current) {
+                                                e.preventDefault();
+                                                return;
+                                            }
+                                            if (onClose) onClose();
+                                        }}
+                                        title="Arrastrar para reordenar"
+                                    >
+                                        <span className="nav-drag-handle" aria-hidden="true">⋮⋮</span>
+                                        <span className="nav-item-icon">{item.icon}</span>
+                                        <span>{item.label}</span>
+                                    </Link>
+                                );
+                            })
                         )}
                     </div>
                 </nav>
