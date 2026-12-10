@@ -15,6 +15,7 @@ export default function DashboardLayout({ children }) {
     const router = useRouter();
     const pathname = usePathname();
     const locale = useLocale();
+    const isVentaRapida = pathname?.includes('/venta-rapida');
 
     useEffect(() => {
         const handleKeyDown = (e) => {
@@ -50,7 +51,7 @@ export default function DashboardLayout({ children }) {
             <BackupReminder />
             <CommandPalette />
             <Toaster
-                position="bottom-right"
+                position={isVentaRapida ? 'top-center' : 'bottom-right'}
                 richColors
                 closeButton
                 duration={4000}

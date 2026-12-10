@@ -236,7 +236,7 @@ export default function VentaRapidaPage() {
             setCartItems(prev => [...prev, newItem]);
         }
 
-        toast.success(`+${totalUnits} ${product.description}`);
+        toast.success(`+${totalUnits} ${product.description}`, { duration: 2000 });
     };
 
     // Remove from cart
