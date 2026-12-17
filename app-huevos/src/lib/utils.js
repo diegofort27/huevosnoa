@@ -105,6 +105,30 @@ export const formatDateLocal = (date = new Date()) => {
     }
 };
 
+/**
+ * Returns HH:mm in Argentina timezone from an ISO timestamp (e.g. created_at).
+ * Returns '' if the value has no time component or is invalid.
+ */
+export const formatTimeLocal = (timestamp) => {
+    if (!timestamp) return '';
+    if (typeof timestamp === 'string' && !timestamp.includes('T') && !timestamp.includes(' ')) {
+        return '';
+    }
+    const dateObj = timestamp instanceof Date ? timestamp : new Date(timestamp);
+    if (isNaN(dateObj.getTime())) return '';
+    try {
+        return new Intl.DateTimeFormat('es-AR', {
+            timeZone: 'America/Argentina/Buenos_Aires',
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: false
+        }).format(dateObj);
+    } catch (e) {
+        console.error('formatTimeLocal: Error formatting time', e);
+        return '';
+    }
+};
+
 export const getGoogleMapsLink = (url) => {
     if (!url) return '';
     if (typeof url !== 'string') return '';

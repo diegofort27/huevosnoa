@@ -9,6 +9,7 @@ import autoTable from 'jspdf-autotable';
 import { useSearch } from '@/components/providers/SearchProvider';
 import { useAuth } from '@/components/providers/AuthProvider';
 import { toast } from 'sonner';
+import { formatTimeLocal } from '@/lib/utils';
 
 export default function CuentasPage() {
     const t = useTranslations('accounts');
@@ -695,6 +696,11 @@ export default function CuentasPage() {
                                             )}
                                             <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: mov.items ? '4px' : '0' }}>
                                                 {new Date(mov.date + 'T12:00:00').toLocaleDateString()}
+                                                {mov.type === 'sale' && formatTimeLocal(mov.createdAt) && (
+                                                    <span style={{ marginLeft: '6px' }}>
+                                                        🕒 {formatTimeLocal(mov.createdAt)}
+                                                    </span>
+                                                )}
                                                 {mov.type === 'adjustment' && mov.date && (
                                                     <span style={{ marginLeft: '4px', fontSize: '10px' }}>
                                                         (Ajuste manual)

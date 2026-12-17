@@ -11,7 +11,7 @@ import { mockPaymentMethods } from '@/lib/mockData';
 
 import { useAuth } from '@/components/providers/AuthProvider';
 import { toast } from 'sonner';
-import { calculateDiscountedPrice, getNextDeliveryDay, formatDateLocal } from '@/lib/utils';
+import { calculateDiscountedPrice, getNextDeliveryDay, formatDateLocal, formatTimeLocal } from '@/lib/utils';
 import { useSearch } from '@/components/providers/SearchProvider';
 
 export default function VentasPage() {
@@ -62,7 +62,7 @@ export default function VentasPage() {
     const canConfirmDelivery = isAdmin || !hasPermission || hasPermission('delivery.confirm') || hasPermission('sales.edit') || hasPermission('sales.create');
 
     // Data state using SWR for aggressive caching
-    const { data: sales = [], error: salesError, isLoading: isSalesLoading } = useSWR('sales', () => getSales(), { 
+    const { data: sales = [], error: salesError, isLoading: isSalesLoading } = useSWR('sales', () => getSales(), {
         revalidateOnFocus: true,
         dedupingInterval: 5000
     });
@@ -815,13 +815,24 @@ export default function VentasPage() {
                 );
             }
         },
-        { 
-            key: 'date', 
-            label: t('date'),
-            render: (value) => {
+        {
+            key: 'date',
+            label: `${t('date')} / Hora`,
+            render: (value, row) => {
                 if (!value) return '-';
                 const [year, month, day] = value.split('T')[0].split('-');
-                return `${day}/${month}/${year}`;
+                const formattedDate = `${day}/${month}/${year}`;
+                const formattedTime = formatTimeLocal(row.createdAt);
+                return (
+                    <div style={{ display: 'flex', flexDirection: 'column', lineHeight: 1.25 }}>
+                        <span>{formattedDate}</span>
+                        {formattedTime && (
+                            <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                                🕒 {formattedTime}
+                            </span>
+                        )}
+                    </div>
+                );
             }
         },
         {
@@ -870,10 +881,10 @@ export default function VentasPage() {
                 const isDelivered = Boolean(row.isDelivered || value === 'success' || isPaid);
                 const methodLabel = row.saleType === 'cash' || row.saleType === 'efectivo' ? 'Efectivo'
                     : row.saleType === 'transfer' || row.saleType === 'transferencia' ? 'Transferencia'
-                    : row.saleType === 'mercadoPago' ? 'Mercado Pago'
-                    : row.saleType === 'check' ? 'Cheque'
-                    : row.saleType === 'other' ? 'Otro'
-                    : '';
+                        : row.saleType === 'mercadoPago' ? 'Mercado Pago'
+                            : row.saleType === 'check' ? 'Cheque'
+                                : row.saleType === 'other' ? 'Otro'
+                                    : '';
 
                 if (isPaid) {
                     return (
@@ -1660,6 +1671,18 @@ export default function VentasPage() {
                                     <span style={{ color: 'var(--text-muted)' }}>Cliente:</span>
                                     <span style={{ fontWeight: '600' }}>{saleToPay.clientName || getClientName(saleToPay.clientId)}</span>
                                 </div>
+                                {saleToPay.date && (
+                                    <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px', fontSize: '14px' }}>
+                                        <span style={{ color: 'var(--text-muted)' }}>Fecha y Hora:</span>
+                                        <span style={{ fontWeight: '600' }}>
+                                            {(() => {
+                                                const [year, month, day] = saleToPay.date.split('T')[0].split('-');
+                                                const timeStr = formatTimeLocal(saleToPay.createdAt);
+                                                return `${day}/${month}/${year}${timeStr ? ` · 🕒 ${timeStr}` : ''}`;
+                                            })()}
+                                        </span>
+                                    </div>
+                                )}
                                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: '8px', borderTop: '1px solid var(--border-color)' }}>
                                     <span style={{ fontWeight: '600' }}>Total a Cobrar:</span>
                                     <span style={{ fontSize: '20px', fontWeight: '700', color: 'var(--accent-success)' }}>
